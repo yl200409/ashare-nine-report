@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ashare-nine-report"
+version = "0.1.0"
+description = "CSV-first A-share nine-section research report generator"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ashare-nine-report contributors" }]
+keywords = ["a-share", "stock", "technical-analysis", "report", "csv"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Financial and Insurance Industry",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = []
+
+[project.optional-dependencies]
+fund-flow = ["efinance>=0.5.0"]
+
+[project.scripts]
+ashare-nine-report = "ashare_analyzer.cli:main"
+
+[tool.setuptools]
+packages = ["ashare_analyzer"]
