@@ -1,5 +1,7 @@
 # A股九段报告 · ashare-nine-report
 
+[![Tests](https://github.com/yl200409/ashare-nine-report/actions/workflows/tests.yml/badge.svg)](https://github.com/yl200409/ashare-nine-report/actions/workflows/tests.yml)
+
 一个面向 A 股日线研究的开源报告工具：用本地 CSV 做数据校验，计算 DKTD 四线、MACD、九转和基础结构状态，按固定九段模板输出 Markdown 研究报告。
 
 > 本项目只做研究、复盘和报告生成，不连接券商、不自动下单、不修改持仓记录。所有输出都不构成投资建议。
