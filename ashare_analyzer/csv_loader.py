@@ -97,6 +97,27 @@ def _parse_date(value: str, row_number: int) -> date:
     raise CsvFormatError(f"第 {row_number} 行日期无法识别：{value!r}")
 
 
+def _parse_intraday_datetime(value: str, row_number: int) -> datetime:
+    text = value.strip()
+    for fmt in (
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M",
+        "%Y.%m.%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y%m%d %H%M",
+        "%Y%m%d %H:%M",
+    ):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise CsvFormatError(
+        f"第 {row_number} 行分钟时间无法识别：{value!r}；"
+        "分钟 CSV 必须包含日期和时间。"
+    )
+
+
 def _header_mapping(
     header: Sequence[str], layout: str, row_number: int
 ) -> dict[str, int]:
@@ -133,6 +154,14 @@ def _looks_like_numeric_cell(value: str) -> bool:
 def _looks_like_date_cell(value: str) -> bool:
     try:
         _parse_date(value, 1)
+    except CsvFormatError:
+        return False
+    return True
+
+
+def _looks_like_datetime_cell(value: str) -> bool:
+    try:
+        _parse_intraday_datetime(value, 1)
     except CsvFormatError:
         return False
     return True
@@ -196,7 +225,7 @@ def _clean_rows(text: str, delimiter: str) -> list[tuple[int, list[str]]]:
 
 
 def _rows_from_text(
-    text: str, delimiter: str
+    text: str, delimiter: str, *, intraday: bool = False
 ) -> tuple[list[str], list[tuple[int, list[str]]]]:
     rows = _clean_rows(text, delimiter)
 
@@ -207,7 +236,9 @@ def _rows_from_text(
             return row, rows[index + 1 :]
 
     _, first = rows[0]
-    if _looks_like_date_cell(first[0]):
+    if _looks_like_date_cell(first[0]) or (
+        intraday and _looks_like_datetime_cell(first[0])
+    ):
         # A headerless TDX export needs a synthetic header.  The first data
         # row must not be consumed as the header.
         return [f"__column_{index}" for index in range(len(first))], rows
@@ -336,6 +367,52 @@ def _read_bar(
         return text
 
     parsed_date = _parse_date(value("date"), row_number)
+    open_price = _parse_number(value("open"), "开盘", row_number)
+    high = _parse_number(value("high"), "最高", row_number)
+    low = _parse_number(value("low"), "最低", row_number)
+    close = _parse_number(value("close"), "收盘", row_number)
+    volume = _parse_number(value("volume"), "成交量", row_number)
+    amount = None
+    if "amount" in mapping and mapping["amount"] < len(row) and row[mapping["amount"]]:
+        amount = _parse_number(row[mapping["amount"]], "成交额", row_number)
+
+    if min(open_price, high, low, close) <= 0:
+        raise CsvFormatError(f"第 {row_number} 行存在非正价格。")
+    if volume < 0:
+        raise CsvFormatError(f"第 {row_number} 行成交量为负。")
+    if amount is not None and amount < 0:
+        raise CsvFormatError(f"第 {row_number} 行成交额为负。")
+    if high < max(open_price, close, low):
+        raise CsvFormatError(f"第 {row_number} 行最高价低于开盘价、收盘价或最低价。")
+    if low > min(open_price, close, high):
+        raise CsvFormatError(f"第 {row_number} 行最低价高于开盘价、收盘价或最高价。")
+
+    return Bar(
+        date=parsed_date,
+        open=open_price,
+        high=high,
+        low=low,
+        close=close,
+        volume=volume,
+        amount=amount,
+    )
+
+
+def _read_intraday_bar(
+    row: Sequence[str],
+    mapping: dict[str, int],
+    row_number: int,
+) -> Bar:
+    def value(field: str) -> str:
+        index = mapping[field]
+        if index >= len(row):
+            raise CsvFormatError(f"第 {row_number} 行缺少 {field} 列。")
+        text = row[index]
+        if text == "":
+            raise CsvFormatError(f"第 {row_number} 行 {field} 为空。")
+        return text
+
+    parsed_date = _parse_intraday_datetime(value("date"), row_number)
     open_price = _parse_number(value("open"), "开盘", row_number)
     high = _parse_number(value("high"), "最高", row_number)
     low = _parse_number(value("low"), "最低", row_number)
@@ -547,6 +624,117 @@ def read_csv(
             f"有效行情仅 {report.valid_rows} 行，少于要求的 {min_rows} 行。",
         )
 
+    return parsed, report
+
+
+def read_intraday_csv(
+    path: str | Path,
+    layout: str = "tdx",
+    strict: bool = False,
+    min_rows: int = 1,
+    *,
+    volume_unit: str = "auto",
+    adjust: str = "unknown",
+) -> tuple[list[Bar], DataQualityReport]:
+    """Read a timestamped intraday CSV without daily-calendar assumptions.
+
+    The returned ``Bar.date`` values are ``datetime`` objects.  The reader
+    preserves the source order and rejects duplicate timestamps.  Session
+    completeness is checked separately by the timeframe aggregators.
+    """
+
+    file_path = Path(path)
+    normalized_adjust = adjust.strip().lower()
+    if normalized_adjust not in VALID_ADJUSTMENTS:
+        raise CsvFormatError("复权方式必须为 qfq、hfq、none 或 unknown。")
+    if volume_unit.strip().lower() not in VALID_VOLUME_UNITS:
+        raise CsvFormatError("成交量单位必须为 auto、hand、share 或 unknown。")
+
+    report = DataQualityReport(
+        source=str(file_path),
+        layout=layout,
+        adjust=normalized_adjust,
+    )
+    if not file_path.exists():
+        raise FileNotFoundError(f"找不到 CSV：{file_path}")
+    if layout.lower() not in {"tdx", "ochl"}:
+        raise CsvFormatError("layout 必须是 tdx 或 ochl。")
+
+    raw = file_path.read_bytes()
+    _reject_binary_spreadsheet(raw, file_path)
+    text, encoding = _decode_text(raw)
+    delimiter = _detect_delimiter(text)
+    header, data_rows = _rows_from_text(text, delimiter, intraday=True)
+    if not data_rows:
+        raise CsvFormatError("CSV 没有分钟行情数据。")
+
+    report.encoding = encoding
+    report.delimiter = _delimiter_label(delimiter)
+    mapping = _header_mapping(header, layout, 1)
+    report.volume_unit = _resolve_volume_unit(
+        volume_unit, _volume_unit_from_header(header, mapping)
+    )
+    if report.volume_unit == "unknown":
+        report.add(
+            "warning",
+            "volume_unit_unknown",
+            "成交量单位未声明：请确认原始导出单位并在命令行用 --volume-unit 标注。",
+        )
+
+    parsed: list[Bar] = []
+    seen_timestamps: dict[datetime, int] = {}
+    previous_input: datetime | None = None
+    report.total_rows = len(data_rows)
+
+    for row_number, row in data_rows:
+        try:
+            bar = _read_intraday_bar(row, mapping, row_number)
+        except CsvFormatError as exc:
+            report.add("error", "invalid_row", str(exc), row=row_number)
+            if strict:
+                raise
+            continue
+
+        moment = bar.date
+        if not isinstance(moment, datetime):
+            raise CsvFormatError("分钟行情解析结果不是 datetime。")
+        if moment in seen_timestamps:
+            first_row = seen_timestamps[moment]
+            raise CsvFormatError(
+                f"重复分钟时间：{moment.isoformat()} 在第 {row_number} 行再次出现，"
+                f"首次出现在第 {first_row} 行。"
+            )
+        if previous_input is not None and moment < previous_input:
+            raise CsvFormatError(
+                f"分钟时间必须严格递增：第 {row_number} 行 "
+                f"{moment.isoformat()} 早于上一行 {previous_input.isoformat()}。"
+            )
+
+        seen_timestamps[moment] = row_number
+        previous_input = moment
+        if bar.volume == 0:
+            report.suspended_rows.append(moment.isoformat())
+            report.add(
+                "warning",
+                "zero_volume",
+                "成交量为 0，可能是停牌或导出缺口；该 K 线不参与指标和信号计算。",
+                row=row_number,
+                date_value=moment.isoformat(),
+            )
+        else:
+            parsed.append(bar)
+
+    report.valid_rows = len(parsed)
+    if parsed:
+        report.first_date = parsed[0].date
+        report.last_date = parsed[-1].date
+
+    if report.valid_rows < min_rows:
+        report.add(
+            "error",
+            "insufficient_rows",
+            f"有效分钟行情仅 {report.valid_rows} 行，少于要求的 {min_rows} 行。",
+        )
     return parsed, report
 
 

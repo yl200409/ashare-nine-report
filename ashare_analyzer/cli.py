@@ -8,7 +8,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from .analysis import analyze
+from .analysis import (
+    analyze,
+    analyze_timeframe,
+    attach_market_constraint,
+)
 from .backtest import (
     BacktestConfig,
     load_point_in_time_universe,
@@ -20,6 +24,7 @@ from .csv_loader import (
     CsvFormatError,
     build_quality_summary,
     read_csv,
+    read_intraday_csv,
     write_clean_csv,
 )
 from .fund_flow import (
@@ -30,6 +35,12 @@ from .fund_flow import (
 )
 from .report import build_report, save_report
 from .nine_section import build_nine_section_report, save_nine_section_report
+from .timeframes import (
+    aggregate_30m_to_60m,
+    aggregate_30m_to_90m,
+    aggregate_30m_to_120m,
+    validate_30m_session,
+)
 from .tdx2db_bridge import (
     Tdx2dbBridgeError,
     export_daily_csv,
@@ -146,8 +157,12 @@ def cmd_nine_report(args: argparse.Namespace) -> int:
         _print_quality(quality)
         print("数据存在阻断性错误，未生成九段报告。")
         return 2
-    result = analyze(bars, quality, args.code, args.name, quality.adjust)
+
     market = None
+    market_cap_pct = None
+    market_zone = None
+    market_basis = ""
+    market_verified = False
     if args.market_csv:
         market_bars, market_quality = read_csv(
             args.market_csv,
@@ -166,9 +181,27 @@ def cmd_nine_report(args: argparse.Namespace) -> int:
                 "上证指数",
                 market_quality.adjust,
             )
+            market_constraint = attach_market_constraint(market)
+            market_cap_pct = market_constraint.cap_pct
+            market_zone = market_constraint.zone
+            market_basis = market_constraint.basis
+            market_verified = market_constraint.zone != "insufficient_data"
         else:
             _print_quality(market_quality)
             print("大盘 CSV 存在阻断性错误，大盘段按“未完成核验”输出。")
+
+    result = analyze(
+        bars,
+        quality,
+        args.code,
+        args.name,
+        quality.adjust,
+        market_cap_pct=market_cap_pct,
+        market_zone=market_zone,
+        market_basis=market_basis,
+        market_verified=market_verified,
+    )
+    result.timeframe_results = _load_timeframes(args)
     report = build_nine_section_report(result, market=market)
     output = (
         Path(args.output)
@@ -182,7 +215,100 @@ def cmd_nine_report(args: argparse.Namespace) -> int:
         f"最新日期 {result.latest.date}；区域 {result.region}；"
         f"建议上限 {result.final_position_pct}%"
     )
+    if result.timeframe_results:
+        summary = "；".join(
+            f"{name} {len(item.bars)} 根"
+            for name, item in result.timeframe_results.items()
+        )
+        print(f"分钟周期：{summary}")
     return 0
+
+
+def _load_intraday(
+    path: str,
+    name: str,
+    minimum_bars: int,
+    args: argparse.Namespace,
+):
+    bars, quality = read_intraday_csv(
+        path,
+        layout=args.layout,
+        strict=args.strict,
+        min_rows=1,
+        volume_unit=args.volume_unit,
+        adjust=args.adjust,
+    )
+    if not quality.is_usable:
+        _print_quality(quality)
+        print(f"{name} CSV 存在阻断性错误，该周期按“未完成核验”输出。")
+        return None
+    for warning in validate_30m_session(bars) if name == "30 分钟" else []:
+        print(f"[分钟数据警告] {warning}")
+    try:
+        return analyze_timeframe(
+            bars,
+            name=name,
+            source=str(Path(path)),
+            minimum_bars=minimum_bars,
+        )
+    except ValueError as exc:
+        print(f"{name} 无法计算：{exc}")
+        return None
+
+
+def _load_timeframes(args: argparse.Namespace):
+    """Load explicit minute files first, then use 30m aggregation fallback."""
+
+    result = {}
+    minute_bars = None
+    if args.minute_csv:
+        loaded = _load_intraday(
+            args.minute_csv,
+            "30 分钟",
+            minimum_bars=640,
+            args=args,
+        )
+        if loaded is not None:
+            minute_bars = loaded.bars
+
+    explicit = (
+        ("60 分钟", args.minute_60_csv, 400),
+        ("90 分钟", args.minute_90_csv, 200),
+        ("120 分钟", args.minute_120_csv, 400),
+    )
+    for name, path, minimum in explicit:
+        if path:
+            loaded = _load_intraday(path, name, minimum_bars=minimum, args=args)
+            if loaded is not None:
+                result[name] = loaded
+
+    if minute_bars:
+        fallbacks = (
+            ("60 分钟", aggregate_30m_to_60m, 400),
+            ("90 分钟", aggregate_30m_to_90m, 200),
+            ("120 分钟", aggregate_30m_to_120m, 400),
+        )
+        for name, aggregator, minimum in fallbacks:
+            if name in result:
+                continue
+            try:
+                bars = aggregator(minute_bars)
+            except ValueError as exc:
+                print(f"{name} 合成失败：{exc}")
+                continue
+            if not bars:
+                print(f"{name} 没有完整聚合组，未接入。")
+                continue
+            try:
+                result[name] = analyze_timeframe(
+                    bars,
+                    name=name,
+                    source="30 分钟 CSV 会话切分合成",
+                    minimum_bars=minimum,
+                )
+            except ValueError as exc:
+                print(f"{name} 合成后无法计算：{exc}")
+    return result
 
 
 def cmd_backtest(args: argparse.Namespace) -> int:
@@ -352,6 +478,25 @@ def build_parser() -> argparse.ArgumentParser:
     nine.add_argument(
         "--market-csv",
         help="可选：上证指数日线 CSV；不提供时大盘段写“未完成核验”",
+    )
+    nine.add_argument(
+        "--minute-csv",
+        help="可选：30 分钟 CSV；按固定交易时段合成 60/90/120 分钟",
+    )
+    nine.add_argument(
+        "--60m-csv",
+        dest="minute_60_csv",
+        help="可选：官方 60 分钟 CSV，优先于 30 分钟合成",
+    )
+    nine.add_argument(
+        "--90m-csv",
+        dest="minute_90_csv",
+        help="可选：官方 90 分钟 CSV，优先于 30 分钟合成",
+    )
+    nine.add_argument(
+        "--120m-csv",
+        dest="minute_120_csv",
+        help="可选：官方 120 分钟 CSV，优先于 30 分钟合成",
     )
     nine.set_defaults(func=cmd_nine_report)
 

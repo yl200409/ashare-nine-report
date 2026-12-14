@@ -1,9 +1,9 @@
 """Render the fixed nine-section A-share research report.
 
 The renderer is deliberately conservative.  It fills only values that the
-engine can compute from the supplied daily CSV.  Sections that require
-external data (index CSV, fund flow, fundamentals, 60/90/120-minute bars)
-are rendered as "未完成核验" instead of being estimated.
+engine can compute from supplied CSV files.  Index, minute, fund-flow and
+fundamental sections are rendered as "未完成核验" when their inputs are absent
+instead of being estimated.
 """
 
 from __future__ import annotations
@@ -11,6 +11,11 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from .analysis import AnalysisResult, REGION_LABELS
+from .divergence import (
+    DivergenceDirection,
+    DivergenceScan,
+    DivergenceSignal,
+)
 
 
 DISCLAIMER = (
@@ -34,6 +39,17 @@ def _pct_points(value: float | None, digits: int = 1) -> str:
 
 def _region(result: AnalysisResult) -> str:
     return REGION_LABELS.get(result.region, result.region)
+
+
+MARKET_ZONE_LABELS = {
+    "above_all": "四线之上",
+    "long_up_short_down": "长多短空",
+    "short_up_long_down": "短多长空",
+    "short_down_long_up": "短空长多",
+    "below_all": "四线之下",
+    "mixed": "四线交错",
+    "insufficient_data": "数据不足",
+}
 
 
 def _prev_close(result: AnalysisResult) -> float | None:
@@ -116,6 +132,15 @@ def _market_section(market: AnalysisResult | None) -> str:
         )
 
     latest = market.latest
+    market_cap = (
+        f"{market.market_cap_pct}%"
+        if market.market_cap_pct is not None and market.market_verified
+        else "未完成核验"
+    )
+    market_zone = MARKET_ZONE_LABELS.get(
+        market.market_zone,
+        market.market_zone,
+    )
     return (
         "| 项目 | 数值 |\n"
         "|---|---:|\n"
@@ -125,12 +150,14 @@ def _market_section(market: AnalysisResult | None) -> str:
         f"| EMA_H90 | {_fmt(latest.long_high)} |\n"
         f"| EMA_L90 | {_fmt(latest.long_low)} |\n"
         f"| 四区 | {_region(market)} |\n"
+        f"| 可执行大盘区域 | {market_zone} |\n"
         f"| 四区趋势基准 | {market.trend_base_pct}% |\n"
-        f"| 结构/风控上限 | {market.structure_cap_pct}% |\n\n"
-        f"结论：上证指数收盘 {_fmt(latest.close, 2)}，位于{_region(market)}，"
+        f"| 结构/风控上限 | {market.structure_cap_pct}% |\n"
+        f"| 大盘仓位上限 | {market_cap} |\n\n"
+        f"结论：上证指数收盘 {_fmt(latest.close, 2)}，位于{_region(market)}；"
         f"四区趋势基准 {market.trend_base_pct}%，结构/风控上限 "
-        f"{market.structure_cap_pct}%。大盘上限需再叠加已核验的市场结构；"
-        "本报告未把单股 30% 上限误写为大盘上限。"
+        f"{market.structure_cap_pct}%，可执行大盘仓位上限 {market_cap}。"
+        f"依据：{market.market_basis}。"
     )
 
 
@@ -170,37 +197,142 @@ def _fund_flow_section(rows: Sequence[dict[str, Any]] | None) -> str:
     )
 
 
-def _structure_section(result: AnalysisResult) -> str:
-    daily = result.daily_structure
-    daily_label = daily.label if daily else "未计算"
-    daily_reason = daily.reason if daily else "当前引擎未返回日线结构结果。"
-    daily_executable = (
-        "是" if daily and daily.is_executable else "否" if daily else "不可计算"
-    )
-    daily_price_anchor = _fmt(daily.price_anchor) if daily else "未计算"
-    daily_dif_anchor = _fmt(daily.dif_anchor, 4) if daily else "未计算"
-    daily_confirm_price = _fmt(daily.confirmation_price) if daily else "未计算"
-    daily_confirm_dif = _fmt(daily.confirmation_dif, 4) if daily else "未计算"
+def _signal_for_table(scan: DivergenceScan) -> DivergenceSignal | None:
+    if scan.primary is not None:
+        return scan.primary
+    if scan.top.current is not None:
+        return scan.top
+    if scan.bottom.current is not None:
+        return scan.bottom
+    return None
 
-    rows = [
-        [
-            "日线",
-            _fmt(result.latest.dif, 4),
-            _fmt(result.latest.dea, 4),
-            _fmt(result.latest.macd_hist, 4),
-            _zero_axis(result.latest.dif),
+
+def _cross_text(scan: DivergenceScan) -> str:
+    if scan.latest_cross_date is None:
+        return scan.latest_cross
+    return f"{scan.latest_cross} {str(scan.latest_cross_date)[5:16]}"
+
+
+def _anchor_text(signal: DivergenceSignal | None) -> str:
+    if signal is None or signal.current is None or signal.previous is None:
+        return "分段不足"
+    if signal.direction == DivergenceDirection.TOP:
+        return (
+            f"CH1 {signal.current.highest_close:.3f} · "
+            f"CH2 {signal.previous.highest_close:.3f}"
+        )
+    return (
+        f"CL1 {signal.current.lowest_close:.3f} · "
+        f"CL2 {signal.previous.lowest_close:.3f}"
+    )
+
+
+def _dif_peak_text(signal: DivergenceSignal | None) -> str:
+    if signal is None or signal.current is None or signal.previous is None:
+        return "分段不足"
+    if signal.direction == DivergenceDirection.TOP:
+        return (
+            f"MDIFH1 {signal.current.dif_peak_normalized} vs "
+            f"MDIFH2 {signal.previous.dif_peak_normalized}"
+        )
+    return (
+        f"MDIFL1 {signal.current.dif_trough_normalized} vs "
+        f"MDIFL2 {signal.previous.dif_trough_normalized}"
+    )
+
+
+def _bar_text(signal: DivergenceSignal | None) -> str:
+    if signal is None:
+        return "未计算"
+    if signal.direction == DivergenceDirection.TOP:
+        return "红柱连续 2/2" if signal.bars_continuous else "红柱未连续 2/2"
+    return "绿柱连续 2/2" if signal.bars_continuous else "绿柱未连续 2/2"
+
+
+def _lock_text(signal: DivergenceSignal | None) -> str:
+    if signal is None or signal.lock_degree is None:
+        return "不可计算"
+    return f"{signal.lock_degree:.1%}（{signal.lock_state}）"
+
+
+def _divergence_row(
+    period: str,
+    latest,
+    scan: DivergenceScan | None,
+    missing_reason: str,
+    data_note: str = "",
+) -> list[str]:
+    if scan is None:
+        return [
+            period,
+            "未接入",
+            "未接入",
+            "未接入",
+            "未接入",
+            "未接入",
+            "未接入",
+            "未接入",
+            "未接入",
+            "未完成核验",
             "未计算",
-            "未计算",
-            "未计算",
-            "未计算",
-            daily_label,
-            "未计算",
-            daily_reason,
-        ],
-        ["60 分钟", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未完成核验", "未计算", "需额外输入 30 分钟 CSV"],
-        ["90 分钟", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未完成核验", "未计算", "需额外输入 30 分钟 CSV"],
-        ["120 分钟", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未接入", "未完成核验", "未计算", "需额外输入官方 120 分钟 CSV"],
+            missing_reason,
+        ]
+    signal = _signal_for_table(scan)
+    label = signal.label if signal else "无钝化"
+    reason = signal.reason if signal else "当前未形成可比较的分段钝化"
+    if data_note:
+        reason = f"{reason}；{data_note}"
+    return [
+        period,
+        _fmt(latest.dif, 4),
+        _fmt(latest.dea, 4),
+        _fmt(latest.macd_hist, 4),
+        _zero_axis(latest.dif),
+        _cross_text(scan),
+        _anchor_text(signal),
+        _dif_peak_text(signal),
+        _bar_text(signal),
+        label,
+        _lock_text(signal),
+        reason,
     ]
+
+
+def _structure_section(result: AnalysisResult) -> str:
+    rows: list[list[str]] = [
+        _divergence_row(
+            "日线",
+            result.latest,
+            result.daily_divergence,
+            "日线结构数据不足",
+        )
+    ]
+    for period, key, reason in (
+        ("60 分钟", "60 分钟", "需提供 30 分钟 CSV 或 60 分钟 CSV"),
+        ("90 分钟", "90 分钟", "需提供 30 分钟 CSV 或 90 分钟 CSV"),
+        ("120 分钟", "120 分钟", "优先提供官方 120 分钟 CSV；否则由 30 分钟合成"),
+    ):
+        timeframe = result.timeframe_results.get(key)
+        if timeframe is None:
+            rows.append(
+                _divergence_row(period, result.latest, None, reason)
+            )
+            continue
+        data_note = (
+            ""
+            if timeframe.data_sufficient
+            else f"样本 {len(timeframe.bars)} 根，低于建议下限 "
+            f"{timeframe.minimum_bars} 根，结构读数仅作观察"
+        )
+        rows.append(
+            _divergence_row(
+                period,
+                timeframe.latest,
+                timeframe.divergence,
+                reason,
+                data_note=data_note,
+            )
+        )
     table = _table(
         [
             "周期",
@@ -218,24 +350,61 @@ def _structure_section(result: AnalysisResult) -> str:
         ],
         rows,
     )
+
+    active_labels: list[str] = []
+    pending_labels: list[str] = []
+    formed_labels: list[str] = []
+    lock_labels: list[str] = []
+    for period, scan in (
+        ("日线", result.daily_divergence),
+        *[
+            (name, timeframe.divergence)
+            for name, timeframe in result.timeframe_results.items()
+        ],
+    ):
+        if scan is None:
+            continue
+        for signal in scan.active:
+            active_labels.append(f"{period} {signal.label}")
+        for signal in scan.pending:
+            pending_labels.append(f"{period} {signal.label}")
+        for signal in (scan.top, scan.bottom):
+            if signal.structure_formed:
+                formed_labels.append(f"{period} {signal.label} 已形成结构")
+            if signal.lock_degree is not None:
+                lock_labels.append(
+                    f"{period} {signal.direction.value} "
+                    f"{signal.lock_degree:.1%}（{signal.lock_state}）"
+                )
+
+    if not active_labels and not pending_labels:
+        state_text = "当前没有已亮或待亮的顶部/底部钝化"
+    else:
+        state_text = (
+            f"已亮：{'、'.join(active_labels) if active_labels else '无'}；"
+            f"待亮：{'、'.join(pending_labels) if pending_labels else '无'}"
+        )
+    formed_text = "、".join(formed_labels) if formed_labels else "未检测到结构形成"
+    lock_text = "；".join(lock_labels) if lock_labels else "未计算"
     return (
         table
         + "\n\n"
         + "**三问**\n\n"
-        + f"1. 哪些周期亮了钝化、哪些待亮：日线为“{daily_label}”；"
-        + "60/90/120 分钟未接入，未完成核验。\n"
-        + f"2. 有没有形成结构：日线“{daily_label}”，可执行确认={daily_executable}；"
-        + f"价格锚点 {daily_price_anchor}，DIF 锚点 {daily_dif_anchor}，"
-        + f"确认价 {daily_confirm_price}，确认 DIF {daily_confirm_dif}。\n"
-        + "3. 锁死度多少、结局倾向：当前引擎未实现完整金叉/死叉分段与 DIF 峰谷，"
-        + "锁死度未计算；不得据此写“结构成立”或加仓。\n\n"
-        + "> 结构口径说明：当前 `structure.py` 是 20 根回看的简化状态机，"
-        + "不是知识库 2.2 的完整四条件分段法。完整分段法是下一阶段目标，"
-        + "在实现前不得把本表日线读数当作完整九段结构结论。"
+        + f"1. 哪些周期亮了钝化、哪些待亮：{state_text}。\n"
+        + f"2. 有没有形成结构：{formed_text}。\n"
+        + f"3. 锁死度多少、结局倾向：{lock_text}。\n\n"
+        + "> 结构口径：按金叉/死叉分段，收盘价比较 CH/CL，DIF 峰谷按 "
+        "`INTPART(LOG10(|DIF|))-1` 归一化；顶部四条件为价格新高、DIF 未新高、"
+        "红柱连续两根、DIF 仍上行，底部完全对称。待亮不等于无钝化。"
     )
 
 
 def _operation_section(result: AnalysisResult) -> str:
+    market_text = (
+        f"已叠加大盘上限 {result.market_cap_pct}%"
+        if result.market_verified
+        else "未叠加已核验大盘约束"
+    )
     return (
         "### 已持仓\n\n"
         f"- 当前动作：{result.action}\n"
@@ -249,8 +418,8 @@ def _operation_section(result: AnalysisResult) -> str:
         "### 未持仓\n\n"
         "- 买入观察条件：\n"
         f"{_bullets(result.observation_conditions)}\n"
-        f"- 当前建议上限：{result.final_position_pct}%（未叠加已核验大盘约束，"
-        "不得超过后续核验的大盘上限）。"
+        f"- 当前建议上限：{result.final_position_pct}%（{market_text}，"
+        "最终以约束链较小值为准）。"
     )
 
 
@@ -337,9 +506,9 @@ def build_nine_section_report(
         "时区：Asia/Shanghai",
         f"行情来源：{result.quality.source}",
         f"复权方式：{result.adjust}",
-        "分析周期：日线；60/90/120 分钟需额外输入分钟 CSV",
+        "分析周期：日线；60/90/120 分钟由输入 CSV 独立计算",
         "指标参数：EMA(H/L,25/90)，MACD(12,26,9)，自算",
-        "结构阈值版本：简化版 20 根回看；完整四条件分段待接入",
+        "结构口径：金叉/死叉分段 + CH/CL + DIF 峰谷 + 四条件 + 锁死度",
         "资金口径：未提供则为未完成核验；主口径为东财大单+超大单",
         "基本面报告期：未提供则为未完成核验",
         "输出格式：Markdown",
@@ -471,8 +640,9 @@ def build_nine_section_report(
         "仓位推导链：",
         "",
         "```text",
-        f"大盘上限：未完成核验（未提供上证指数 CSV）" if market is None else
-        f"大盘趋势基准：{market.trend_base_pct}%",
+        f"大盘上限：未完成核验（未提供上证指数 CSV）"
+        if not result.market_verified
+        else f"大盘上限：{result.market_cap_pct}%（{result.market_basis}）",
         f"四区趋势基准：{result.trend_base_pct}%",
         f"结构阶段上限：{result.structure_cap_pct}%",
         f"基本面修正：未完成核验（未提供基本面数据）",
@@ -480,8 +650,13 @@ def build_nine_section_report(
         f"当前执行：min(已核验约束) = {result.final_position_pct}%",
         "```",
         "",
-        "> 以上“当前执行”只叠加了本报告已核验的约束；大盘、资金流、基本面"
-        "未核验时，不得把它当作最终实盘仓位。",
+        (
+            "> 以上“当前执行”已叠加已核验的大盘上限；资金流、基本面未核验时，"
+            "仍不得把它当作最终实盘仓位。"
+            if result.market_verified
+            else "> 以上“当前执行”只叠加了本报告已核验的约束；大盘、资金流、基本面"
+            "未核验时，不得把它当作最终实盘仓位。"
+        ),
         "",
         "---",
         "",

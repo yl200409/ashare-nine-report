@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 MARKET_ZONES = {
     "above_all": 80,
+    "long_up_short_down": 60,
     "short_up_long_down": 40,
     "short_down_long_up": 20,
     "below_all": 0,
@@ -90,6 +91,10 @@ def market_cap_from_channel(
         )
     if close > long_high and close < short_high:
         return MarketCapResult(
-            "short_down_long_up", 20, "指数在长线多上方、短线多下方"
+            "long_up_short_down", 60, "指数在长线多上方、短线多下方"
+        )
+    if close < short_low and close > long_low:
+        return MarketCapResult(
+            "short_down_long_up", 20, "指数在长线空上方、短线空下方"
         )
     return MarketCapResult("mixed", 20, "指数位于四线交错区")

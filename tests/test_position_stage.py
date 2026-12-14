@@ -41,11 +41,12 @@ class PositionStageTests(unittest.TestCase):
 
     def test_market_zones_are_named_and_bounded(self) -> None:
         self.assertEqual(set(MARKET_ZONES), {
-            "above_all", "short_up_long_down", "short_down_long_up",
-            "below_all", "mixed", "insufficient_data",
+            "above_all", "long_up_short_down", "short_up_long_down",
+            "short_down_long_up", "below_all", "mixed", "insufficient_data",
         })
         self.assertEqual(MARKET_ZONES["below_all"], 0)
         self.assertEqual(MARKET_ZONES["above_all"], 80)
+        self.assertEqual(MARKET_ZONES["long_up_short_down"], 60)
 
     def test_invalid_percentage_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -81,3 +82,25 @@ class PositionStageTests(unittest.TestCase):
         )
         self.assertEqual(cap.zone, "above_all")
         self.assertEqual(cap.cap_pct, 80)
+
+    def test_index_long_up_short_down_uses_sixty_percent_cap(self) -> None:
+        cap = market_cap_from_channel(
+            close=3900,
+            short_high=4000,
+            short_low=3800,
+            long_high=3700,
+            long_low=3600,
+        )
+        self.assertEqual(cap.zone, "long_up_short_down")
+        self.assertEqual(cap.cap_pct, 60)
+
+    def test_index_short_down_long_up_uses_twenty_percent_cap(self) -> None:
+        cap = market_cap_from_channel(
+            close=3500,
+            short_high=3700,
+            short_low=3600,
+            long_high=3800,
+            long_low=3400,
+        )
+        self.assertEqual(cap.zone, "short_down_long_up")
+        self.assertEqual(cap.cap_pct, 20)

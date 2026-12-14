@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
 from typing import Sequence
 
+from .divergence import (
+    DivergenceScan,
+    DivergenceStatus,
+    analyze_divergence,
+)
 from .indicators import (
     IndicatorRow,
     calculate_indicators,
@@ -13,7 +17,13 @@ from .indicators import (
     slope_pct,
 )
 from .models import Bar, DataQualityReport
-from .position import PositionInputs, calculate_position
+from .position import (
+    MARKET_ZONES,
+    MarketCapResult,
+    PositionInputs,
+    calculate_position,
+    market_cap_from_channel,
+)
 from .structure import (
     STRUCTURE_LABELS,
     StructureResult,
@@ -64,6 +74,23 @@ class PositionStep:
 
 
 @dataclass
+class TimeframeAnalysis:
+    """Computed rows and divergence state for one auxiliary timeframe."""
+
+    name: str
+    source: str
+    bars: list[Bar]
+    rows: list[IndicatorRow]
+    latest: IndicatorRow
+    divergence: DivergenceScan
+    minimum_bars: int
+
+    @property
+    def data_sufficient(self) -> bool:
+        return len(self.bars) >= self.minimum_bars
+
+
+@dataclass
 class AnalysisResult:
     code: str
     name: str
@@ -94,6 +121,12 @@ class AnalysisResult:
     invalidation: list[str] = field(default_factory=list)
     risks: list[str] = field(default_factory=list)
     daily_structure: StructureResult | None = None
+    daily_divergence: DivergenceScan | None = None
+    timeframe_results: dict[str, TimeframeAnalysis] = field(default_factory=dict)
+    market_cap_pct: int | None = None
+    market_zone: str = "insufficient_data"
+    market_basis: str = "未完成核验"
+    market_verified: bool = False
     position_components: dict[str, int] = field(default_factory=dict)
     binding_constraint: str = ""
 
@@ -412,6 +445,84 @@ def _long_channel_ready(bars: Sequence[Bar]) -> bool:
     return len(bars) >= 90
 
 
+def analyze_timeframe(
+    bars: Sequence[Bar],
+    name: str,
+    source: str,
+    minimum_bars: int,
+) -> TimeframeAnalysis:
+    """Calculate indicators and full divergence for one timeframe."""
+
+    ordered = sorted(bars, key=lambda item: item.date)
+    if len(ordered) < 2:
+        raise ValueError(f"{name} 至少需要 2 根 K 线。")
+    rows = calculate_indicators(ordered)
+    divergence = analyze_divergence(
+        [row.close for row in rows],
+        [float(row.dif) for row in rows],
+        [float(row.dea) for row in rows],
+        [float(row.macd_hist) for row in rows],
+        [row.date for row in rows],
+    )
+    return TimeframeAnalysis(
+        name=name,
+        source=source,
+        bars=list(ordered),
+        rows=rows,
+        latest=rows[-1],
+        divergence=divergence,
+        minimum_bars=minimum_bars,
+    )
+
+
+def market_constraint_from_result(market: AnalysisResult) -> MarketCapResult:
+    """Translate an index result into an executable market cap."""
+
+    if market.region == "insufficient_data":
+        return MarketCapResult(
+            "insufficient_data",
+            0,
+            "上证指数长线通道未完成 90 根预热，不能给出可执行大盘上限",
+        )
+    latest = market.latest
+    values = (
+        latest.close,
+        latest.short_high,
+        latest.short_low,
+        latest.long_high,
+        latest.long_low,
+    )
+    if any(value is None for value in values):
+        return MarketCapResult(
+            "insufficient_data",
+            0,
+            "上证指数四线数据不完整，不能给出可执行大盘上限",
+        )
+    channel = market_cap_from_channel(
+        close=float(latest.close),
+        short_high=float(latest.short_high),
+        short_low=float(latest.short_low),
+        long_high=float(latest.long_high),
+        long_low=float(latest.long_low),
+    )
+    cap = min(channel.cap_pct, market.structure_cap_pct)
+    basis = channel.basis
+    if cap < channel.cap_pct:
+        basis += f"；指数结构/风控上限进一步降至 {cap}%"
+    return MarketCapResult(channel.zone, cap, basis)
+
+
+def attach_market_constraint(market: AnalysisResult) -> MarketCapResult:
+    """Attach the executable market cap to an index analysis result."""
+
+    result = market_constraint_from_result(market)
+    market.market_cap_pct = result.cap_pct
+    market.market_zone = result.zone
+    market.market_basis = result.basis
+    market.market_verified = result.zone != "insufficient_data"
+    return result
+
+
 def _action(region: str, final_position: int) -> str:
     if region == "insufficient_data":
         return "数据不足，暂不给出方向性结论"
@@ -434,6 +545,11 @@ def analyze(
     code: str,
     name: str,
     adjust: str = "unknown",
+    *,
+    market_cap_pct: int | None = None,
+    market_zone: str | None = None,
+    market_basis: str = "",
+    market_verified: bool | None = None,
 ) -> AnalysisResult:
     if len(bars) < 2:
         raise ValueError("至少需要 2 根有效日线才能分析。")
@@ -468,18 +584,48 @@ def analyze(
         [row.dif if row.dif is not None else 0.0 for row in rows],
         lookback=20,
     )
+    daily_divergence = analyze_divergence(
+        [row.close for row in rows],
+        [float(row.dif) for row in rows],
+        [float(row.dea) for row in rows],
+        [float(row.macd_hist) for row in rows],
+        [row.date for row in rows],
+    )
     if daily_structure.state in {
         StructureState.BOTTOM_CONFIRMED,
         StructureState.TOP_CONFIRMED,
     }:
         cap = min(cap, 30 if daily_structure.state == StructureState.BOTTOM_CONFIRMED else 10)
+    if daily_divergence.top.status == DivergenceStatus.ACTIVE:
+        cap = min(cap, 40 if region == "above_both" else 20)
+    if daily_divergence.top.structure_formed:
+        cap = min(cap, 40 if region == "above_both" else 20)
+    if (
+        region == "below_both"
+        and daily_divergence.bottom.status == DivergenceStatus.ACTIVE
+    ):
+        cap = min(30, max(cap, BOTTOM_TRIAL_POSITION_PCT))
+    if region == "below_both" and daily_divergence.bottom.structure_formed:
+        cap = min(30, max(cap, BOTTOM_TRIAL_POSITION_PCT))
     # This entry point has no index input.  The market cap remains an explicit
     # 100% placeholder in the diagnostic chain and is disclosed as unverified
     # rather than silently pretending a verified 0% market constraint.
+    actual_market_cap = 100 if market_cap_pct is None else market_cap_pct
+    actual_market_zone = (
+        "insufficient_data" if market_zone is None else market_zone
+    )
+    if actual_market_zone not in MARKET_ZONES:
+        raise ValueError(f"未知大盘区域：{actual_market_zone}")
+    actual_market_verified = (
+        market_cap_pct is not None if market_verified is None else market_verified
+    )
+    actual_market_basis = market_basis or (
+        "大盘约束未完成核验" if not actual_market_verified else "已核验大盘四区"
+    )
     position_result = calculate_position(
         PositionInputs(
-            market_zone="insufficient_data",
-            market_cap_pct=100,
+            market_zone=actual_market_zone,
+            market_cap_pct=actual_market_cap,
             trend_base_pct=base,
             structure_cap_pct=cap,
             fundamental_adjustment_pct=30,
@@ -518,6 +664,12 @@ def analyze(
         f"；独立结构状态机：{STRUCTURE_LABELS[daily_structure.state]}"
         + (f"（{daily_structure.reason}）" if daily_structure.reason else "")
     )
+    if daily_divergence.primary is not None:
+        primary = daily_divergence.primary
+        structure += (
+            f"；完整分段钝化：{primary.label}"
+            f"（{primary.reason}）"
+        )
     nine_text = _nine_turn_text(latest)
     if top_risk:
         structure += "；检测到价格新高而 DIF 未同步创新高/高九拐向，按顶部风险降级"
@@ -602,7 +754,14 @@ def analyze(
         risks.append(
             f"数据质量存在 {len(quality.warnings)} 条警告，结论需在原始行情复核后使用。"
         )
-    risks.append("大盘四线约束未接入单股分析入口，仓位链中的大盘上限 100% 仅为占位，不可执行。")
+    if not actual_market_verified:
+        risks.append(
+            "大盘四线约束未接入单股分析入口，仓位链中的大盘上限 100% 仅为占位，不可执行。"
+        )
+    else:
+        risks.append(
+            f"大盘约束已核验：{actual_market_basis}，大盘上限 {actual_market_cap}%。"
+        )
     if not long_ready:
         risks.insert(
             0,
@@ -662,6 +821,11 @@ def analyze(
         invalidation=invalidation,
         risks=risks,
         daily_structure=daily_structure,
+        daily_divergence=daily_divergence,
+        market_cap_pct=actual_market_cap,
+        market_zone=actual_market_zone,
+        market_basis=actual_market_basis,
+        market_verified=actual_market_verified,
         position_components=position_result.components,
         binding_constraint=position_result.binding_constraint,
     )

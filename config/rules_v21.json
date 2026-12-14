@@ -46,6 +46,35 @@
     "signal": 9,
     "histogram": "2 * (DIF - DEA)"
   },
+  "divergence": {
+    "segmentation": "golden_cross_to_golden_cross_for_top; death_cross_to_death_cross_for_bottom",
+    "price_field": "close",
+    "dif_normalization": "PDIF = INTPART(LOG10(ABS(DIF))) - 1; MDIF = INTPART(DIF / 10^PDIF)",
+    "top_conditions": [
+      "CH1 > CH2",
+      "MDIFH1 < MDIFH2",
+      "MACD > 0 and REF(MACD, 1) > 0",
+      "DIF >= REF(DIF, 1)"
+    ],
+    "bottom_conditions": [
+      "CL1 < CL2",
+      "MDIFL1 > MDIFL2",
+      "MACD < 0 and REF(MACD, 1) < 0",
+      "DIF <= REF(DIF, 1)"
+    ],
+    "alternate_peak_top": "CH1 > CH3 > CH2 and MDIFH1 < MDIFH3",
+    "alternate_peak_bottom": "CL1 < CL3 < CL2 and MDIFL1 > MDIFL3",
+    "structure_formed_top": "DIF turns down and close < REF(CH1, 1)",
+    "structure_formed_bottom": "DIF turns up and close > REF(CL1, 1)",
+    "invalidated_top": "MDIFH1 >= MDIFH2",
+    "invalidated_bottom": "MDIFL1 <= MDIFL2",
+    "lock_degree": "(prior_peak_dif - current_dif) / ABS(current_dif)",
+    "lock_thresholds": {
+      "easy_to_disappear_below": 0.10,
+      "tug_of_war_max": 0.30,
+      "locked_above": 0.30
+    }
+  },
   "nine_turn": {
     "comparison_lag": 4,
     "required_count": 9,

@@ -31,6 +31,7 @@ class EnvironmentTests(unittest.TestCase):
     def test_required_project_files_exist(self) -> None:
         for relative in (
             "README.md",
+            "CHANGELOG.md",
             "LICENSE",
             "DISCLAIMER.md",
             ".gitignore",
@@ -57,12 +58,19 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(rules["channels"]["short_high"]["period"], 25)
         self.assertEqual(rules["channels"]["long_low"]["period"], 90)
         self.assertEqual(rules["channels"]["long_warmup_bars"], 150)
+        self.assertEqual(rules["divergence"]["price_field"], "close")
+        self.assertEqual(len(rules["divergence"]["top_conditions"]), 4)
+        self.assertEqual(len(rules["divergence"]["bottom_conditions"]), 4)
+        self.assertEqual(
+            rules["divergence"]["lock_thresholds"]["locked_above"],
+            0.30,
+        )
         self.assertEqual(rules["nine_turn"]["comparison_lag"], 4)
         self.assertEqual(rules["nine_turn"]["required_count"], 9)
         self.assertEqual(rules["position"]["single_stock_cap_pct"], 30)
         self.assertEqual(rules["position"]["trial_cap_pct"], 10)
         self.assertEqual(rules["backtest"]["signal_execution"], "next trading day open")
-        self.assertEqual(ashare_analyzer.__version__, "0.1.0")
+        self.assertEqual(ashare_analyzer.__version__, "0.2.0")
 
 
 if __name__ == "__main__":
